@@ -1,0 +1,17 @@
+[project]
+name = "task3-sentinel-data-processing-and-feature-pipeline"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "pandas>=3.1.2",
+    "python-dateutil>=4.0.0",
+    "python-dotenv>=1.2.4",
+    "supabase>=2.34.3",
+]
+
+[dependency-groups]
+dev = [
+    "nbformat>=5.11.1",
+]

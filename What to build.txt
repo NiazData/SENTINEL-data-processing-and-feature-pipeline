@@ -1,0 +1,20 @@
+WHAT TO BUILD
+
+1.Load customer, merchant, device, transaction, payment_outcome and label into pandas (or SQL). 
+Use the SENTINEL data from Project Work 4 and 5: your own Supabase load (sql/create_table + python 
+ingest.py all) or 
+the API endpoints shared in class. A sample of a few thousand rows is enough where the task says so.
+
+2.Data quality report: nulls per column, duplicates, wrong types, outliers in amount, 
+and the row count per split (warmup, train, validation, holdout).
+
+3.Compute amount_to_average_ratio (amount divided by the customer's 90-day average), 
+is_new_device (device not seen for this customer in 90 days), 
+customer_merchant_distance_km (haversine on latitude and longitude), is_night, 
+transaction_count_last_1_hour and transaction_amount_last_24_hours. Use only data from before 
+each transaction (no future leakage).
+
+4.Assign reason codes R01 to R06, velocity and high-risk MCC with the thresholds from class.
+
+5.Compare your values with the provided features table and report the match rate per feature. 
+Explain every mismatch you find.
