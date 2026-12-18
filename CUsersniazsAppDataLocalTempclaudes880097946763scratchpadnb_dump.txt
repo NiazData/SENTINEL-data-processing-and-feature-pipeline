@@ -1,0 +1,320 @@
+===== Cell 0 [markdown] =====
+# SENTINEL — Data Processing & Feature Pipeline
+
+Builds the point-in-time (leakage-free) fraud-risk features and reason codes for a sample of
+SENTINEL transactions pulled live from Supabase, runs a data quality report, and validates the
+computed features/reason codes against Supabase's own ground-truth `features` table.
+
+Sections follow `What to build.txt` 1:1:
+1. Load data
+2. Data quality report
+3. Feature engineering
+4. Reason codes
+5. Compare against provided features table, report match rate, explain mismatches
+
+===== Cell 1 [code] =====
+import os
+import math
+import json
+import bisect
+from datetime import timedelta
+
+import numpy as np
+import pandas as pd
+from dotenv import load_dotenv
+from supabase import create_client
+
+pd.set_option("display.max_columns", 50)
+pd.set_option("display.width", 160)
+
+load_dotenv()
+supabase = create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_KEY"])
+print("Connected to Supabase.")
+
+===== Cell 2 [markdown] =====
+## 1. Load customer, merchant, device, transaction, payment_outcome and label data
+
+We pull the first 5,000 transactions ordered by `transaction_id`. Because transaction IDs are assigned in chronological order, this sample is a contiguous slice from the start of the dataset — so every customer's trailing 90/24/1-hour history needed for point-in-time features is itself contained in the sample (nothing relevant was fetched and then cut off).
+
+===== Cell 3 [code] =====
+TARGET_TRANSACTIONS = 5000
+PAGE_SIZE = 1000
+
+
+def fetch_transaction_sample(limit=TARGET_TRANSACTIONS, page_size=PAGE_SIZE):
+    rows = []
+    start = 0
+    while len(rows) < limit:
+        current_size = min(page_size, limit - len(rows))
+        response = (
+            supabase.table("transactions")
+            .select("*")
+            .order("transaction_id")
+            .range(start, start + current_size - 1)
+            .execute()
+        )
+        batch = response.data or []
+        rows.extend(batch)
+        if len(batch) < current_size:
+            break
+        start += len(batch)
+    return rows[:limit]
+
+
+def fetch_by_ids(table_name, id_field, ids, batch_size=200):
+    ids = list(set(ids))
+    result = []
+    for start in range(0, len(ids), batch_size):
+        id_batch = ids[start:start + batch_size]
+        if not id_batch:
+            continue
+        response = supabase.table(table_name).select("*").in_(id_field, id_batch).execute()
+        result.extend(response.data or [])
+    return result
+
+
+tx_rows = fetch_transaction_sample()
+print(f"Fetched {len(tx_rows)} transactions")
+
+customer_ids = {r["customer_id"] for r in tx_rows}
+merchant_ids = {r["merchant_id"] for r in tx_rows}
+device_ids = {r["device_id"] for r in tx_rows if r.get("device_id") is not None}
+transaction_ids = {r["transaction_id"] for r in tx_rows}
+
+customer_rows = fetch_by_ids("customers", "customer_id", customer_ids)
+merchant_rows = fetch_by_ids("merchants", "merchant_id", merchant_ids)
+device_rows = fetch_by_ids("devices", "device_id", device_ids)
+label_rows = fetch_by_ids("labels", "transaction_id", transaction_ids)
+outcome_rows = fetch_by_ids("payment_outcomes", "transaction_id", transaction_ids)
+
+print(f"customers={len(customer_rows)}  merchants={len(merchant_rows)}  devices={len(device_rows)}  "
+      f"labels={len(label_rows)}  payment_outcomes={len(outcome_rows)}")
+
+customers = pd.DataFrame(customer_rows)
+merchants = pd.DataFrame(merchant_rows)
+devices = pd.DataFrame(device_rows)
+labels = pd.DataFrame(label_rows)
+outcomes = pd.DataFrame(outcome_rows)
+transactions = pd.DataFrame(tx_rows)
+
+transactions["transaction_time"] = pd.to_datetime(transactions["transaction_time"], utc=True, format="ISO8601")
+customers["created_at"] = pd.to_datetime(customers["created_at"], utc=True, format="ISO8601")
+if not outcomes.empty:
+    outcomes["outcome_time"] = pd.to_datetime(outcomes["outcome_time"], utc=True, format="ISO8601")
+if not labels.empty and "label_available_at" in labels:
+    labels["label_available_at"] = pd.to_datetime(labels["label_available_at"], utc=True, format="ISO8601")
+
+transactions.head(3)
+
+===== Cell 4 [markdown] =====
+## 2. Data quality report
+
+Nulls per column, duplicate keys, type/range sanity checks, amount outliers, and row counts per split.
+
+===== Cell 5 [code] =====
+tables = {
+    "customers": customers,
+    "merchants": merchants,
+    "devices": devices,
+    "transactions": transactions,
+    "payment_outcomes": outcomes,
+    "labels": labels,
+}
+
+print("=== Null counts per column ===")
+for name, df in tables.items():
+    print(f"\n-- {name} ({len(df)} rows) --")
+    null_counts = df.isna().sum()
+    print(null_counts[null_counts > 0] if null_counts.any() else "no nulls")
+
+===== Cell 6 [code] =====
+print("=== Duplicate primary keys ===")
+key_cols = {
+    "customers": "customer_id",
+    "merchants": "merchant_id",
+    "devices": "device_id",
+    "transactions": "transaction_id",
+    "payment_outcomes": "transaction_id",
+    "labels": "transaction_id",
+}
+for name, key in key_cols.items():
+    df = tables[name]
+    dupes = df[key].duplicated().sum()
+    print(f"{name:18s} duplicate {key}: {dupes}")
+
+print("\nDuplicate full rows (exact duplicates; dict-valued columns compared as strings):")
+for name, df in tables.items():
+    print(f"{name:18s} {df.astype(str).duplicated().sum()}")
+
+===== Cell 7 [code] =====
+print("=== Type / range sanity checks ===")
+print("transaction_amount dtype:", transactions["transaction_amount"].dtype)
+print("amount_paise dtype:", transactions["amount_paise"].dtype)
+
+mismatch = (transactions["amount_paise"] - (transactions["transaction_amount"] * 100).round()).abs() > 1
+print(f"amount_paise vs transaction_amount*100 mismatches: {mismatch.sum()} / {len(transactions)}")
+
+negative_amount = (transactions["transaction_amount"] <= 0).sum()
+print(f"non-positive transaction_amount: {negative_amount}")
+
+future_tx = (transactions["transaction_time"] > pd.Timestamp.now(tz="UTC")).sum()
+print(f"transactions timestamped in the future: {future_tx}")
+
+bad_category = ~merchants["merchant_category"].isin(
+    ["grocery", "food", "electronics", "gaming", "gift_cards", "quick_commerce",
+     "healthcare", "education", "travel", "other"]
+)
+print(f"merchants with an unexpected category label: {bad_category.sum()}")
+
+===== Cell 8 [code] =====
+print("=== Outliers in transaction amount (IQR method) ===")
+q1, q3 = transactions["transaction_amount"].quantile([0.25, 0.75])
+iqr = q3 - q1
+lower, upper = q1 - 1.5 * iqr, q3 + 1.5 * iqr
+outliers = transactions[(transactions["transaction_amount"] < lower) | (transactions["transaction_amount"] > upper)]
+print(f"IQR bounds: [{lower:.2f}, {upper:.2f}]")
+print(f"Outlier transactions: {len(outliers)} / {len(transactions)} ({len(outliers)/len(transactions):.1%})")
+print(transactions["transaction_amount"].describe())
+
+===== Cell 9 [code] =====
+print("=== Row count per split ===")
+all_splits = ["warmup", "train", "validation", "holdout"]
+print(transactions["split"].value_counts().reindex(all_splits, fill_value=0))
+print("\nThe sample is the first 5,000 transactions by transaction_id (= chronological) order, "
+      "i.e. a contiguous slice from the very start of the dataset, so it lands entirely inside "
+      "the warmup split. Pulling a later-starting or random sample would populate the other "
+      "splits, at the cost of needing extra history fetches for point-in-time correctness.")
+
+===== Cell 10 [markdown] =====
+## 3. Point-in-time feature engineering
+
+For every transaction we only look at **strictly earlier** transactions of the same customer (`transaction_time < t`), so nothing from the current or a future transaction leaks in.
+
+- `amount_to_average_ratio` — current amount / mean amount of this customer's transactions in the preceding 90 days (`NaN` if no prior history).
+- `is_new_device` — device not seen for this customer in the preceding 90 days (`None` if the device on this transaction is itself unknown).
+- `customer_merchant_distance_km` — haversine distance between the transaction's recorded `customer_location` and the merchant's location (`NaN` if `customer_location` wasn't captured).
+- `is_new_city` — the customer's current location city not seen among their own prior `customer_location` cities in the preceding 90 days (`None` if location unknown). This is about where *the customer* has been, not where the merchant is.
+- `is_night` — IST hour in `[0, 5)`.
+- `transaction_count_last_1_hour` / `transaction_amount_last_24_hours` — prior authorisation attempts (any outcome) for this customer in the trailing window, current transaction excluded.
+
+===== Cell 11 [code] =====
+HIGH_RISK_MCC = {"electronics", "gaming", "gift_cards"}
+GEO_MISMATCH_KM = 500.0
+IST_OFFSET = timedelta(hours=5, minutes=30)
+
+
+def haversine_km(lat1, lon1, lat2, lon2):
+    if any(pd.isna(v) for v in (lat1, lon1, lat2, lon2)):
+        return float("nan")
+    r = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dlambda / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(a))
+
+
+merchants_idx = merchants.set_index("merchant_id")
+customers_idx = customers.set_index("customer_id")
+
+tx = transactions.copy()
+tx["merchant_category"] = tx["merchant_id"].map(merchants_idx["merchant_category"])
+tx["merchant_city"] = tx["merchant_id"].map(lambda m: merchants_idx.loc[m, "merchant_location"]["city"])
+tx["merchant_lat"] = tx["merchant_id"].map(lambda m: merchants_idx.loc[m, "merchant_location"]["lat"])
+tx["merchant_lon"] = tx["merchant_id"].map(lambda m: merchants_idx.loc[m, "merchant_location"]["lon"])
+
+tx["customer_loc_city"] = tx["customer_location"].map(lambda l: l.get("city") if isinstance(l, dict) else None)
+tx["customer_loc_lat"] = tx["customer_location"].map(lambda l: l.get("lat") if isinstance(l, dict) else None)
+tx["customer_loc_lon"] = tx["customer_location"].map(lambda l: l.get("lon") if isinstance(l, dict) else None)
+tx["missing_customer_location"] = tx["customer_location"].isna()
+
+tx["account_created_at"] = tx["customer_id"].map(customers_idx["created_at"])
+tx["account_age_days"] = (tx["transaction_time"] - tx["account_created_at"]).dt.days
+tx["is_new_account"] = tx["account_age_days"] < 30
+
+tx["hour_of_day_ist"] = (tx["transaction_time"] + IST_OFFSET).dt.hour
+tx["is_night"] = tx["hour_of_day_ist"].between(0, 4)
+
+tx["customer_merchant_distance_km"] = tx.apply(
+    lambda r: haversine_km(r["customer_loc_lat"], r["customer_loc_lon"], r["merchant_lat"], r["merchant_lon"]),
+    axis=1,
+)
+
+# failed-outcome timestamps per customer, for the R04 velocity-of-failures check
+failed_by_customer = {}
+if not outcomes.empty:
+    outcomes_tx = outcomes.merge(tx[["transaction_id", "customer_id"]], on="transaction_id", how="left")
+    failed = outcomes_tx[outcomes_tx["status"] == "FAILED"]
+    for cust, grp in failed.groupby("customer_id"):
+        failed_by_customer[cust] = sorted(grp["outcome_time"].tolist())
+
+tx = tx.sort_values(["customer_id", "transaction_time"]).reset_index(drop=True)
+print(f"{len(tx)} transactions ready for feature computation")
+
+===== Cell 12 [code] =====
+rows = []
+for cust, grp in tx.groupby("customer_id", sort=False):
+    grp = grp.sort_values("transaction_time")
+    times = grp["transaction_time"].tolist()
+    amounts = grp["transaction_amount"].astype(float).tolist()
+    device_list = grp["device_id"].tolist()
+    cust_city_list = grp["customer_loc_city"].tolist()
+    failed_times = failed_by_customer.get(cust, [])
+
+    n = len(grp)
+    for i in range(n):
+        t = times[i]
+        lo90, lo24, lo1 = t - timedelta(days=90), t - timedelta(hours=24), t - timedelta(hours=1)
+        hist_idx = [j for j in range(n) if j != i and lo90 <= times[j] < t]
+
+        if hist_idx:
+            hist_amounts = [amounts[j] for j in hist_idx]
+            amount_to_avg_ratio = amounts[i] / (sum(hist_amounts) / len(hist_amounts))
+        else:
+            amount_to_avg_ratio = float("nan")
+
+        device_missing = pd.isna(device_list[i])
+        if device_missing:
+            is_new_device = None
+        elif hist_idx:
+            hist_devices = {device_list[j] for j in hist_idx if not pd.isna(device_list[j])}
+            is_new_device = device_list[i] not in hist_devices
+        else:
+            is_new_device = True
+
+        if pd.isna(cust_city_list[i]):
+            is_new_city = None
+        else:
+            hist_cities = {cust_city_list[j] for j in hist_idx if not pd.isna(cust_city_list[j])}
+            is_new_city = cust_city_list[i] not in hist_cities
+
+        count_1h = sum(1 for j in range(n) if j != i and lo1 <= times[j] < t)
+        amount_24h = sum(amounts[j] for j in range(n) if j != i and lo24 <= times[j] < t)
+
+        failed_count_24h = 0
+        if failed_times:
+            left = bisect.bisect_left(failed_times, lo24)
+            right = bisect.bisect_left(failed_times, t)
+            failed_count_24h = right - left
+
+        rows.append({
+            "transaction_id": grp.iloc[i]["transaction_id"],
+            "amount_to_average_ratio": amount_to_avg_ratio,
+            "is_new_device": is_new_device,
+            "is_new_city": is_new_city,
+            "transaction_count_last_1_hour": count_1h,
+            "transaction_amount_last_24_hours": amount_24h,
+            "failed_count_last_24_hours": failed_count_24h,
+        })
+
+feat = pd.DataFrame(rows).set_index("transaction_id")
+tx = tx.set_index("transaction_id").join(feat)
+tx["has_recent_failures"] = tx["failed_count_last_24_hours"] >= 3
+
+required_features = [
+    "amount_to_average_ratio", "is_new_device", "customer_merchant_distance_km",
+    "is_night", "transaction_count_last_1_hour", "transaction_amount_last_24_hours",
+]
+tx[required_features].head(10)
+
+===== Cell 13 [markdown] =====
